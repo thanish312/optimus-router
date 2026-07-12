@@ -1,0 +1,11 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+tests
+docker-test-output
+models
+assets
+local-output
+*.md
+*.zip
