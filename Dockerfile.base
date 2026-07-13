@@ -18,15 +18,13 @@ FROM python:3.11-slim-bookworm
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
     INPUT_PATH=/input/tasks.json OUTPUT_PATH=/output/results.json \
-    QWEN_MODEL_PATH=/opt/optimus/models/qwen.gguf \
-    DEEPSEEK_MODEL_PATH=/opt/optimus/models/deepseek.gguf \
+    MODEL_PATH=/opt/optimus/models/model.gguf \
     CLASSIFIER_DIR=/opt/optimus/assets/classifier \
     LLAMA_SERVER_PATH=/opt/optimus/bin/llama-server \
     LLAMA_SERVER_URL=http://127.0.0.1:8089 MANAGE_LLAMA_SERVER=1 \
-    QWEN_CONTEXT_SIZE=2048 DEEPSEEK_CONTEXT_SIZE=3072 LLAMA_THREADS=2 \
-    LLAMA_BATCH_SIZE=512 LLAMA_UBATCH_SIZE=128 LLAMA_KV_CACHE_TYPE=q8_0 \
-    LLAMA_STARTUP_POLL_INTERVAL=0.1 DEEPSEEK_CATEGORIES=math,logic \
-    MODEL_STARTUP_TIMEOUT=180 DEEPSEEK_PHASE_DEADLINE_SECONDS=270 REMOTE_BUDGET=0
+    CONTEXT_SIZE=2048 LLAMA_THREADS=2 MODEL_STARTUP_TIMEOUT=180 \
+    REMOTE_BUDGET=0 REPAIR_DEADLINE_SECONDS=390 LOCAL_DEADLINE_SECONDS=520 \
+    REMOTE_DEADLINE_SECONDS=530 FINALIZE_DEADLINE_SECONDS=545
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgomp1 libstdc++6 \
@@ -35,10 +33,8 @@ WORKDIR /opt/optimus
 COPY requirements.txt ./requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
 COPY --from=llama-builder /src/llama.cpp/build/bin/llama-server /opt/optimus/bin/llama-server
-COPY --from=model_assets /qwen.gguf /opt/optimus/models/qwen.gguf
-COPY --from=model_assets /deepseek.gguf /opt/optimus/models/deepseek.gguf
+COPY --from=model_assets /model.gguf /opt/optimus/models/model.gguf
 COPY --from=classifier_assets / /opt/optimus/assets/classifier/
-RUN test -s /opt/optimus/assets/classifier/model.onnx \
-    && test -s /opt/optimus/assets/classifier/tokenizer.json \
-    && test -s /opt/optimus/models/qwen.gguf \
-    && test -s /opt/optimus/models/deepseek.gguf
+RUN test -s /opt/optimus/models/model.gguf \
+    && test -s /opt/optimus/assets/classifier/model.onnx \
+    && test -s /opt/optimus/assets/classifier/tokenizer.json

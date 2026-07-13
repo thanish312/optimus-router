@@ -1,12 +1,14 @@
 # syntax=docker/dockerfile:1.7
-# Fast application image. The expensive compiler, dependencies, models, and
-# classifier live in the reusable base image built by Dockerfile.base.
-ARG BASE_IMAGE=optimus-router-base:v6
+ARG BASE_IMAGE=optimus-router-base:v4
 FROM ${BASE_IMAGE}
 
-# Preserve the challenge's zero-outgoing-token default even when an older base
-# image was built with a different environment value.
 ENV REMOTE_BUDGET=0
+
+# Compatibility with the already-built dual-model base: fresh v4 bases use
+# model.gguf directly, while the existing cached base stores Qwen as qwen.gguf.
+RUN if [ ! -e /opt/optimus/models/model.gguf ] && [ -e /opt/optimus/models/qwen.gguf ]; then \
+      ln -s qwen.gguf /opt/optimus/models/model.gguf; \
+    fi
 
 COPY app /opt/optimus/app
 RUN python -m py_compile /opt/optimus/app/*.py

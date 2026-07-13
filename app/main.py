@@ -18,19 +18,18 @@ from .clients import (
     wait_for_llama,
 )
 from .config import Settings
+from .helpers import category_prompt, render_structured, structured_request
 from .routing import (
     CATEGORY_ORDER,
-    QWEN_PROMPTS,
+    PROMPTS,
     REMOTE_PROMPTS,
     Classification,
     combine_classification,
-    deepseek_user_prompt,
     exceeds_local_context,
+    is_compound_math,
     max_tokens_for,
-    model_role,
-    qwen_max_tokens,
     remote_max_tokens,
-    task_contract,
+    repair_system,
 )
 from .validators import Validation, validate
 
@@ -97,61 +96,16 @@ def atomic_write(
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
         handle.flush()
-        # Intermediate checkpoints only need atomic visibility. Forcing the
-        # container overlay to disk after every task is surprisingly costly;
-        # reserve fsync for the final result.
         if durable:
             os.fsync(handle.fileno())
     os.replace(temp_path, path)
 
 
-def trace_attempt(
-    settings: Settings,
-    candidate: Candidate,
-    raw: str,
-    finish: str,
-    source: str,
-    result: Validation,
-) -> None:
-    if settings.attempts_path is None:
-        return
-    settings.attempts_path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
-        "task_id": candidate.task.task_id,
-        "category": candidate.task.classification.category,
-        "source": source,
-        "finish": finish,
-        "valid": result.ok,
-        "failure": result.reason,
-        "raw": raw,
-        "answer": candidate.answer,
-    }
-    with settings.attempts_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-
-def write_diagnostics(settings: Settings, candidates: dict[int, Candidate]) -> None:
-    if settings.attempts_path is None:
-        return
-    path = settings.attempts_path.with_name("diagnostics.json")
-    payload = [
-        {
-            "task_id": candidate.task.task_id,
-            "category": candidate.task.classification.category,
-            "valid": candidate.valid,
-            "source": candidate.source or "none",
-            "failure": candidate.failure,
-            "best_answer": candidate.answer,
-        }
-        for candidate in sorted(candidates.values(), key=lambda item: item.task.index)
-    ]
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
 def apply_validation(candidate: Candidate, raw: str, source: str, finish: str = "") -> Validation:
     result = validate(candidate.task.classification.category, candidate.task.prompt, raw)
     candidate.answer = result.answer or raw.strip()
-    if finish == "length" and not result.ok:
+    length_sensitive = candidate.task.classification.category in {"math", "logic"}
+    if result.ok and finish == "length" and length_sensitive:
         candidate.valid = False
         candidate.failure = "response hit the output limit"
         result = Validation(False, candidate.answer, candidate.failure)
@@ -165,57 +119,51 @@ def apply_validation(candidate: Candidate, raw: str, source: str, finish: str = 
 def local_generate(
     settings: Settings,
     task: Task,
-    role: str,
     *,
     repair: str = "",
     previous: str = "",
     timeout_limit: float | None = None,
 ) -> tuple[str, str]:
     category = task.classification.category
-    if role == "deepseek":
-        system = ""
-        user = deepseek_user_prompt(category, task.prompt, repair=repair, previous=previous)
-        cap = max_tokens_for(category, task.prompt, "deepseek")
-        model = "local"
-        # Distilled R1 is used for closed-form math and constraint solving here,
-        # not creative generation.  A narrower distribution makes repeated runs
-        # more stable and avoids spending tokens exploring weak branches.
-        temperature = 0.25
-        top_p = 0.90
-        timeout = 125.0
-        enable_thinking = None
+    request = None if repair else structured_request(category, task.prompt)
+    system = repair_system(category, repair, task.prompt) if repair else PROMPTS[category]
+    schema = None
+    if request is not None:
+        system = request.system
+        schema = request.schema
     else:
-        system = QWEN_PROMPTS.get(category, QWEN_PROMPTS["generic"])
-        contract = task_contract(category, task.prompt)
-        if contract:
-            system += " Task contract: " + contract
-        user = task.prompt
-        if repair:
-            system += (
-                f" The previous response failed validation: {repair}. Produce a corrected, complete "
-                "response now without discussing the correction."
-            )
-            user = f"Original task:\n{task.prompt}\n\nPrevious response:\n{previous[:2400]}"
-        cap = qwen_max_tokens(category, task.prompt)
-        model = "local"
-        temperature = 0.0
-        top_p = 1.0
-        timeout = 90.0
-        enable_thinking = False
-    if timeout_limit is not None:
-        timeout = max(1.0, min(timeout, timeout_limit))
-    return chat_completion(
+        system = category_prompt(category, task.prompt, system)
+    user = task.prompt
+    if repair:
+        user = f"Original task:\n{task.prompt}\n\nPrevious response:\n{previous[:1800]}"
+    cap = request.max_tokens if request is not None else max_tokens_for(category, task.prompt)
+    if repair and category == "math":
+        cap = 224 if is_compound_math(task.prompt, category) else 128
+    timeout = 60.0 if timeout_limit is None else max(1.0, min(60.0, timeout_limit))
+    raw, finish = chat_completion(
         settings.llama_url,
         system,
         user,
         cap,
-        model=model,
-        temperature=temperature,
-        top_p=top_p,
+        temperature=0.0,
         timeout=timeout,
         local_options=True,
-        enable_thinking=enable_thinking,
+        json_schema=schema,
     )
+    if request is not None and finish != "length":
+        try:
+            return render_structured(request.kind, raw, task.prompt), finish
+        except Exception as exc:
+            preview = raw.replace("\n", " ")[:500]
+            log(
+                f"task={task.task_id!r} helper={request.kind} failed: "
+                f"{type(exc).__name__}: {exc}; raw={preview!r}"
+            )
+            # Returning the raw structured attempt intentionally makes normal
+            # validation fail, which activates local repair and then remote
+            # fallback without discarding the diagnostic output.
+            return raw, "helper_error"
+    return raw, finish
 
 
 def remote_generate(
@@ -239,116 +187,14 @@ def remote_generate(
     return raw, finish, model
 
 
-def run_local_phase(
-    settings: Settings,
-    role: str,
-    queue: list[Task],
-    candidates: dict[int, Candidate],
-    answers: dict[int, str],
-    task_ids: list[object],
-    start: float,
-    deadline: float,
-    *,
-    allow_repair: bool,
-) -> None:
-    if not queue or elapsed(start) >= deadline:
-        return
-    if role == "deepseek":
-        model_path = settings.deepseek_model_path
-        context_size = settings.deepseek_context_size
-    else:
-        model_path = settings.qwen_model_path
-        context_size = settings.qwen_context_size
-
-    process = start_llama(settings, model_path, context_size, role)
-    try:
-        model_started = time.monotonic()
-        wait_for_llama(settings, process)
-        log(
-            f"{role} ready at {elapsed(start):.1f}s; load={time.monotonic() - model_started:.2f}s "
-            f"queued={len(queue)} batch={settings.batch_size}/{settings.ubatch_size} "
-            f"kv={settings.kv_cache_type}"
-        )
-        for task in queue:
-            if elapsed(start) >= deadline:
-                log(f"{role} phase deadline reached")
-                break
-            # Leave time to checkpoint and validate the complete results file.
-            # This caps the in-flight HTTP request too; checking only before a
-            # request could otherwise let a 90-second generation cross 10 min.
-            request_time_left = settings.finalize_deadline - elapsed(start) - 8.0
-            if request_time_left <= 1.0:
-                log(f"{role} finalization reserve reached")
-                break
-            candidate = candidates[task.index]
-            source = role if not candidate.answer else f"{role}_fallback"
-            try:
-                generation_started = time.monotonic()
-                raw, finish = local_generate(
-                    settings,
-                    task,
-                    role,
-                    timeout_limit=request_time_left,
-                )
-                result = apply_validation(candidate, raw, source, finish)
-                trace_attempt(settings, candidate, raw, finish, source, result)
-                log(
-                    f"task={task.task_id!r} {role} finish={finish} valid={result.ok} "
-                    f"generation={time.monotonic() - generation_started:.2f}s "
-                    f"elapsed={elapsed(start):.1f}s"
-                )
-                repair_cutoff = min(settings.repair_deadline, deadline - 45.0)
-                if not result.ok and allow_repair and elapsed(start) < repair_cutoff:
-                    repair_time_left = settings.finalize_deadline - elapsed(start) - 8.0
-                    if repair_time_left > 1.0:
-                        repaired, repair_finish = local_generate(
-                            settings,
-                            task,
-                            role,
-                            repair=result.reason,
-                            previous=raw,
-                            timeout_limit=repair_time_left,
-                        )
-                        repair_source = f"{role}_repair"
-                        repair_result = apply_validation(
-                            candidate,
-                            repaired,
-                            repair_source,
-                            repair_finish,
-                        )
-                        trace_attempt(
-                            settings,
-                            candidate,
-                            repaired,
-                            repair_finish,
-                            repair_source,
-                            repair_result,
-                        )
-                        log(
-                            f"task={task.task_id!r} {role} repair finish={repair_finish} "
-                            f"valid={repair_result.ok} elapsed={elapsed(start):.1f}s"
-                        )
-            except Exception as exc:
-                candidate.failure = f"{role} generation error: {exc}"
-                log(f"task={task.task_id!r} {role} error: {exc}")
-            if candidate.answer:
-                answers[task.index] = candidate.answer
-                atomic_write(settings.output_path, task_ids, answers)
-    finally:
-        stop_process(process)
-        log(f"{role} stopped at {elapsed(start):.1f}s")
-
-
 def main() -> int:
     settings = Settings.from_env()
     start = time.monotonic()
+    process = None
     executor: ThreadPoolExecutor | None = None
     raw_tasks = load_input(settings.input_path)
     task_ids = [task_id for task_id, _ in raw_tasks]
     answers: dict[int, str] = {}
-    if settings.attempts_path is not None:
-        settings.attempts_path.parent.mkdir(parents=True, exist_ok=True)
-        settings.attempts_path.write_text("", encoding="utf-8")
     atomic_write(settings.output_path, task_ids, answers)
     log(
         f"loaded {len(raw_tasks)} tasks; remote_budget={settings.remote_budget} "
@@ -370,9 +216,8 @@ def main() -> int:
     for task in tasks:
         cls = task.classification
         log(
-            f"task={task.task_id!r} category={cls.category} "
-            f"model={model_role(cls.category, settings.deepseek_categories)} "
-            f"source={cls.source} confidence={cls.confidence:.3f}"
+            f"task={task.task_id!r} category={cls.category} source={cls.source} "
+            f"confidence={cls.confidence:.3f}"
         )
 
     candidates = {task.index: Candidate(task=task) for task in tasks}
@@ -382,53 +227,84 @@ def main() -> int:
     try:
         if settings.fireworks_available:
             executor = ThreadPoolExecutor(max_workers=min(2, settings.remote_budget))
-            oversized = []
-            for task in tasks:
-                role = model_role(task.classification.category, settings.deepseek_categories)
-                context = (
-                    settings.deepseek_context_size
-                    if role == "deepseek"
-                    else settings.qwen_context_size
-                )
-                if exceeds_local_context(task.classification.category, task.prompt, context, role):
-                    oversized.append(task)
-            for task in sorted(oversized, key=lambda item: item.index)[: settings.remote_budget]:
+            direct = sorted(
+                (
+                    task
+                    for task in tasks
+                    if exceeds_local_context(
+                        task.classification.category,
+                        task.prompt,
+                        settings.context_size,
+                    )
+                ),
+                key=lambda task: task.index,
+            )[: settings.remote_budget]
+            for task in direct:
                 remote_futures[executor.submit(remote_generate, settings, task)] = task
                 remote_started += 1
-                log(f"task={task.task_id!r} started direct context fallback")
+                log(f"task={task.task_id!r} started direct local-context fallback")
+
+        process = start_llama(settings)
+        wait_for_llama(settings, process)
+        log(f"local model ready at {elapsed(start):.1f}s")
 
         direct_indexes = {task.index for task in remote_futures.values()}
-        deepseek_queue = sorted(
-            (
-                task
-                for task in tasks
-                if task.index not in direct_indexes
-                and model_role(task.classification.category, settings.deepseek_categories) == "deepseek"
-            ),
+        local_queue = sorted(
+            (task for task in tasks if task.index not in direct_indexes),
             key=lambda item: (CATEGORY_ORDER.get(item.classification.category, 99), item.index),
         )
-        try:
-            run_local_phase(
-                settings,
-                "deepseek",
-                deepseek_queue,
-                candidates,
-                answers,
-                task_ids,
-                start,
-                settings.deepseek_phase_deadline,
-                # A bounded local repair costs no challenge output tokens and
-                # can prevent a later paid fallback for truncated formatting.
-                allow_repair=True,
-            )
-        except Exception as exc:
-            log(f"deepseek phase failed: {exc}")
 
-        # Remote context calls overlap classifier work and the entire first model phase.
+        for task in local_queue:
+            if elapsed(start) >= settings.local_deadline:
+                log("local generation deadline reached")
+                break
+            request_time_left = settings.finalize_deadline - elapsed(start) - 8.0
+            if request_time_left <= 1.0:
+                log("finalization reserve reached")
+                break
+            candidate = candidates[task.index]
+            try:
+                raw, finish = local_generate(
+                    settings,
+                    task,
+                    timeout_limit=request_time_left,
+                )
+                result = apply_validation(candidate, raw, "local", finish)
+                log(
+                    f"task={task.task_id!r} local finish={finish} valid={result.ok} "
+                    f"elapsed={elapsed(start):.1f}s"
+                )
+                if (
+                    not result.ok
+                    and finish != "length"
+                    and elapsed(start) < settings.repair_deadline
+                ):
+                    repair_time_left = settings.finalize_deadline - elapsed(start) - 8.0
+                    if repair_time_left > 1.0:
+                        repaired, repair_finish = local_generate(
+                            settings,
+                            task,
+                            repair=result.reason,
+                            previous=raw,
+                            timeout_limit=repair_time_left,
+                        )
+                        repair_result = apply_validation(candidate, repaired, "local_repair", repair_finish)
+                        log(
+                            f"task={task.task_id!r} repair finish={repair_finish} "
+                            f"valid={repair_result.ok} elapsed={elapsed(start):.1f}s"
+                        )
+            except Exception as exc:
+                candidate.failure = f"local generation error: {exc}"
+                log(f"task={task.task_id!r} local error: {exc}")
+            if candidate.answer:
+                answers[task.index] = candidate.answer
+                atomic_write(settings.output_path, task_ids, answers)
+
+        # Collect remote requests that overlapped model loading/local inference.
         for future, task in list(remote_futures.items()):
             candidate = candidates[task.index]
             try:
-                raw, finish, model = future.result(timeout=45.0)
+                raw, finish, model = future.result(timeout=max(1.0, 45.0))
                 result = apply_validation(candidate, raw, f"remote:{model}", finish)
                 log(f"task={task.task_id!r} remote finish={finish} valid={result.ok}")
             except Exception as exc:
@@ -438,36 +314,37 @@ def main() -> int:
                 answers[task.index] = candidate.answer
                 atomic_write(settings.output_path, task_ids, answers)
 
-        # Qwen handles its native categories first, then every unfinished or
-        # structurally invalid DeepSeek/direct-remote task as a bounded fallback.
-        qwen_queue = sorted(
-            (task for task in tasks if not candidates[task.index].valid),
-            key=lambda item: (
-                0 if model_role(item.classification.category, settings.deepseek_categories) == "qwen" else 1,
-                CATEGORY_ORDER.get(item.classification.category, 99),
-                item.index,
-            ),
-        )
-        try:
-            run_local_phase(
-                settings,
-                "qwen",
-                qwen_queue,
-                candidates,
-                answers,
-                task_ids,
-                start,
-                settings.local_deadline,
-                allow_repair=True,
-            )
-        except Exception as exc:
-            log(f"qwen phase failed: {exc}")
+        # If a direct remote call failed, obtain a local fallback while time remains.
+        for task in tasks:
+            candidate = candidates[task.index]
+            if task.index not in direct_indexes or candidate.valid:
+                continue
+            if elapsed(start) >= settings.local_deadline:
+                break
+            try:
+                raw, finish = local_generate(settings, task)
+                result = apply_validation(candidate, raw, "local_after_remote", finish)
+                log(f"task={task.task_id!r} local fallback finish={finish} valid={result.ok}")
+                if candidate.answer:
+                    answers[task.index] = candidate.answer
+                    atomic_write(settings.output_path, task_ids, answers)
+            except Exception as exc:
+                log(f"task={task.task_id!r} local fallback error: {exc}")
 
+        # Spend any remaining API budget only on invalid or unfinished local answers.
         remaining = settings.remote_budget - remote_started
-        if remaining > 0 and settings.fireworks_available and elapsed(start) < settings.remote_deadline:
+        if (
+            remaining > 0
+            and settings.fireworks_available
+            and elapsed(start) < settings.remote_deadline
+        ):
             invalid = sorted(
                 (candidate for candidate in candidates.values() if not candidate.valid),
-                key=lambda item: (0 if not item.answer else 1, item.task.index),
+                key=lambda item: (
+                    0 if not item.answer else 1,
+                    0 if item.task.classification.category in {"math", "logic", "code_generation"} else 1,
+                    item.task.index,
+                ),
             )[:remaining]
             remote_started += len(invalid)
             remote_time_left = settings.finalize_deadline - elapsed(start) - 8.0
@@ -499,25 +376,23 @@ def main() -> int:
             except FuturesTimeout:
                 log("remote fallback collection deadline reached")
 
+        # Every task should retain its best non-empty attempt even when validation failed.
         for index, candidate in candidates.items():
             if index not in answers and candidate.answer:
                 answers[index] = candidate.answer
             if index not in answers:
                 answers[index] = "Unable to complete the requested task."
         atomic_write(settings.output_path, task_ids, answers, durable=True)
-        write_diagnostics(settings, candidates)
         valid_count = sum(candidate.valid for candidate in candidates.values())
-        by_source: dict[str, int] = {}
-        for candidate in candidates.values():
-            by_source[candidate.source or "none"] = by_source.get(candidate.source or "none", 0) + 1
         log(
             f"finished {len(tasks)} tasks; structurally_valid={valid_count}/{len(tasks)} "
-            f"sources={by_source} remote_requests={remote_started} elapsed={elapsed(start):.1f}s"
+            f"remote_requests={remote_started} elapsed={elapsed(start):.1f}s"
         )
         return 0
     finally:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
+        stop_process(process)
 
 
 if __name__ == "__main__":

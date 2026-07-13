@@ -198,6 +198,20 @@ def _bullet_requirement(prompt: str) -> int | None:
     return words[match.group(1).lower()] if match else None
 
 
+def _allowed_sentiment_labels(prompt: str) -> set[str]:
+    """Extract the explicit label list, excluding later explanatory prose."""
+    label = r"positive|negative|mixed|neutral"
+    match = re.search(
+        rf"\b(?:as|using)\s+((?:{label})(?:\s*,\s*(?:{label}))*(?:\s*,?\s*or\s+(?:{label}))?)"
+        rf"(?=\s+and\s+(?:give|provide|explain|justify)|\s*[:.]|$)",
+        prompt,
+        re.I,
+    )
+    if not match:
+        return set()
+    return set(re.findall(rf"\b(?:{label})\b", match.group(1), re.I))
+
+
 def _validate_summary(prompt: str, answer: str) -> Validation:
     required_bullets = _bullet_requirement(prompt)
     per_bullet_limit: int | None = None
@@ -262,6 +276,12 @@ def validate(category: str, prompt: str, raw_answer: str) -> Validation:
         if not label_match:
             return Validation(False, answer, "expected a sentiment label and reason")
         label = label_match.group(1).lower()
+        allowed = {item.lower() for item in _allowed_sentiment_labels(prompt)}
+        if allowed and label not in allowed:
+            if label == "mixed" and "neutral" in allowed:
+                label = "neutral"
+            else:
+                return Validation(False, answer, f"label {label} was not offered by the task")
         reason_match = re.search(r"(?:justification|reason)\s*:\s*(.+)", answer, re.I | re.S)
         if reason_match:
             reason = reason_match.group(1).strip()
