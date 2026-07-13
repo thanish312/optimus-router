@@ -63,14 +63,15 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "logic",
-        re.compile(r"\b(using (?:the )?clues|each (?:has|owns|ordered|chooses|chose|selected|selects|was assigned) a different|logic puzzle|constraint-based|who (?:owns|ordered|has|selected) which|determine (?:who|every assignment|the assignment|the status))\b", re.I),
+        re.compile(r"\b(using (?:the )?clues|each\b.{0,80}\b(?:attends?|has|owns|ordered|chooses|chose|selected|selects|was assigned)\b.{0,30}\bdifferent|logic puzzle|constraint-based|who (?:owns|ordered|has|selected|attends) which|determine (?:who|every assignment|the assignment|the status)|arranged (?:from )?left to right|immediately (?:left|right)|right end|left end|unique ordering|what is the (?:unique )?order)\b", re.I),
     ),
     (
         "math",
         re.compile(
             r"(?:\b(calculate|compute|arithmetic|percentage|percent|growth rate|"
             r"project(?:ed|ion)|average monthly|total cost|distance travelled|"
-            r"relative speed|revenue|recipe|what (?:will|does) it cost)\b|"
+            r"relative speed|revenue|recipe|bakery|flour|loaves?|pancakes?|"
+            r"ingredient|cost per|what (?:will|does) it cost)\b|"
             r"\d+(?:\.\d+)?\s*%|\b\d+(?:\.\d+)?\s*km/h\b)",
             re.I,
         ),
@@ -111,6 +112,14 @@ def combine_classification(prompt: str, prediction: dict | None) -> Classificati
     if rule and rule == predicted:
         return Classification(rule, "rule+minilm", confidence, margin, second)
     if rule:
+        if (
+            rule == "factual"
+            and predicted
+            and predicted != "factual"
+            and confidence >= 0.995
+            and margin >= 0.98
+        ):
+            return Classification(predicted, "minilm_over_broad_factual_rule", confidence, margin, second)
         return Classification(rule, "rule_override", confidence, margin, second)
     if predicted and confidence >= 0.995 and margin >= 0.98:
         return Classification(predicted, "minilm", confidence, margin, second)

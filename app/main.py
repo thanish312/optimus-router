@@ -18,7 +18,7 @@ from .clients import (
     wait_for_llama,
 )
 from .config import Settings
-from .helpers import category_prompt, render_structured, structured_request
+from .helpers import category_prompt, deterministic_answer, render_structured, structured_request
 from .routing import (
     CATEGORY_ORDER,
     PROMPTS,
@@ -125,6 +125,9 @@ def local_generate(
     timeout_limit: float | None = None,
 ) -> tuple[str, str]:
     category = task.classification.category
+    exact = deterministic_answer(category, task.prompt) if not repair else None
+    if exact is not None:
+        return exact, "deterministic"
     request = None if repair else structured_request(category, task.prompt)
     system = repair_system(category, repair, task.prompt) if repair else PROMPTS[category]
     schema = None

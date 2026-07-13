@@ -196,8 +196,8 @@ def math_kind(prompt: str) -> str:
         return "motion"
     if re.search(r"\b(revenue|month-over-month|quarter-over-quarter|growth rates?|forecast|project)\b", text):
         return "revenue"
-    if re.search(r"\b(recipe|cookies?|muffins?|bars?|servings?)\b", text) and re.search(
-        r"\b(cup|cost|price|per)\b", text
+    if re.search(r"\b(recipe|bakery|flour|loaves?|pancakes?|cookies?|muffins?|bars?|servings?)\b", text) and re.search(
+        r"\b(cup|kilogram|kg|cost|price|per)\b", text
     ):
         return "ratio_cost"
     if re.search(r"\bsimple interest\b", text):
@@ -225,6 +225,136 @@ def structured_request(category: str, prompt: str) -> StructuredRequest | None:
         return StructuredRequest("ner", NER_SYSTEM, NER_SCHEMA, 224)
     if category == "logic":
         return StructuredRequest("logic", LOGIC_SYSTEM, LOGIC_SCHEMA, 224)
+    return None
+
+
+def _stock_answer(prompt: str) -> str | None:
+    start = re.search(
+        r"\b(?:starts?|begins?)\s+with\s+([\d,]+(?:\.\d+)?)\s+([A-Za-z][A-Za-z -]{0,35}?)(?=[.,])",
+        prompt,
+        re.I,
+    )
+    if not start:
+        return None
+    value = float(start.group(1).replace(",", ""))
+    unit = start.group(2).strip()
+    operation = re.compile(
+        r"(?P<dec>\b(?:sells?|sold|discards?|discarded|ships?|shipped|loses?|lost|removes?)\s+(?P<decv>\d+(?:\.\d+)?)\s*(?:%|percent))|"
+        r"(?P<inc>\b(?:receives?|received)(?:\s+a)?(?:\s+shipment\s+of)?\s+(?P<incv>[\d,]+(?:\.\d+)?))|"
+        r"(?P<add>\b(?:adds?|added|restocks?|restocked)(?:\s+by|\s+with)?\s+(?P<addv>[\d,]+(?:\.\d+)?))|"
+        r"(?P<sub>\b(?:sells?|sold|ships?|shipped|discards?|discarded|removes?)\s+(?P<subv>[\d,]+(?:\.\d+)?)\s+(?!percent))",
+        re.I,
+    )
+    count = 0
+    for match in operation.finditer(prompt, start.end()):
+        if match.group("dec"):
+            value *= 1 - float(match.group("decv")) / 100
+        elif match.group("inc"):
+            value += float(match.group("incv").replace(",", ""))
+        elif match.group("add"):
+            value += float(match.group("addv").replace(",", ""))
+        elif match.group("sub"):
+            value -= float(match.group("subv").replace(",", ""))
+        count += 1
+    if count < 2:
+        return None
+    shown = _number(value)
+    if abs(value - round(value)) < 1e-9:
+        shown = f"{int(round(value)):,}"
+    return f"Final answer: {shown} {unit} remain."
+
+
+def _ratio_cost_answer(prompt: str) -> str | None:
+    setup = re.search(
+        r"\buses?\s+(\d+\s*/\s*\d+|\d+(?:\.\d+)?)\s+"
+        r"(kilograms?|kg|cups?|liters?|litres?)\s+(?:of\s+([A-Za-z]+)\s+)?"
+        r"(?:to make|for)\s+(\d+)\s+([A-Za-z]+)",
+        prompt,
+        re.I,
+    )
+    if not setup:
+        return None
+
+    def parsed(value: str) -> float:
+        if "/" in value:
+            numerator, denominator = value.split("/", 1)
+            return float(numerator.strip()) / float(denominator.strip())
+        return float(value)
+
+    base_amount = parsed(setup.group(1))
+    unit = setup.group(2)
+    ingredient = setup.group(3) or "amount"
+    base_count = float(setup.group(4))
+    item = setup.group(5)
+    targets = re.findall(rf"\b(?:for|make|required for)\s+(\d+)\s+{re.escape(item)}\b", prompt, re.I)
+    price = re.search(
+        rf"\b{re.escape(ingredient)}\s+costs?\s+\$?([\d,]+(?:\.\d+)?)\s+per\s+"
+        rf"(?:{re.escape(unit)}|kilogram|kg|cup|liter|litre)\b",
+        prompt,
+        re.I,
+    )
+    if not targets or not price or base_count <= 0:
+        return None
+    target_count = float(targets[-1])
+    required = base_amount * target_count / base_count
+    cost = required * float(price.group(1).replace(",", ""))
+    return (
+        f"Final answer: {ingredient} required: {_number(required)} {unit}; "
+        f"total {ingredient} cost: ${cost:,.2f}."
+    )
+
+
+def _positional_answer(prompt: str) -> str | None:
+    declaration = re.search(
+        r"\b(?:books?|items?)\s+((?:[A-Z]\s*,\s*)+[A-Z](?:\s*,?\s*and\s*[A-Z])?)\s+are arranged",
+        prompt,
+    )
+    if not declaration:
+        return None
+    items = list(dict.fromkeys(re.findall(r"\b[A-Z]\b", declaration.group(1))))
+    if not 2 <= len(items) <= 8:
+        return None
+
+    def valid(order: tuple[str, ...]) -> bool:
+        positions = {item: index for index, item in enumerate(order)}
+        for left, right in re.findall(r"\b([A-Z])\s+is immediately left of\s+([A-Z])\b", prompt):
+            if positions[right] - positions[left] != 1:
+                return False
+        for right, left in re.findall(r"\b([A-Z])\s+is immediately right of\s+([A-Z])\b", prompt):
+            if positions[right] - positions[left] != 1:
+                return False
+        for left, right in re.findall(r"\b([A-Z])\s+is (?:somewhere )?left of\s+([A-Z])\b", prompt):
+            if positions[left] >= positions[right]:
+                return False
+        for right, left in re.findall(r"\b([A-Z])\s+is (?:somewhere )?right of\s+([A-Z])\b", prompt):
+            if positions[right] <= positions[left]:
+                return False
+        for item in re.findall(r"\b([A-Z])\s+is at the right end\b", prompt):
+            if order[-1] != item:
+                return False
+        for item in re.findall(r"\b([A-Z])\s+is at the left end\b", prompt):
+            if order[0] != item:
+                return False
+        return True
+
+    solutions = [order for order in itertools.permutations(items) if valid(order)]
+    if not solutions:
+        return "Final solution: inconsistent - no ordering satisfies every clue."
+    rendered = [", ".join(order) for order in solutions]
+    if len(solutions) == 1:
+        return f"Final solution: {rendered[0]}. This ordering is unique."
+    return "Final solution: underdetermined - valid orderings: " + " | ".join(rendered) + "."
+
+
+def deterministic_answer(category: str, prompt: str) -> str | None:
+    if category == "math":
+        kind = math_kind(prompt)
+        if kind == "stock":
+            return _stock_answer(prompt)
+        if kind == "ratio_cost":
+            return _ratio_cost_answer(prompt)
+    if category == "logic":
+        return _positional_answer(prompt)
     return None
 
 
